@@ -37,6 +37,8 @@ You have access to AdLoop MCP tools that connect Google Ads and Google Analytics
 | `get_keyword_performance` | Keyword analysis — quality scores, competitive metrics | `date_range_start`, `date_range_end` |
 | `get_search_terms` | Find negative keyword opportunities and understand user intent | `date_range_start`, `date_range_end` |
 | `get_negative_keywords` | List existing negative keywords for a campaign or all campaigns | `campaign_id` (optional) |
+| `get_asset_group_performance` | Performance Max asset group metrics — impressions, clicks, cost, ad strength | `date_range_start`, `date_range_end` |
+| `get_asset_group_assets` | List assets in an asset group with performance labels | `asset_group_id` |
 | `run_gaql` | Custom queries not covered by other tools | `query`, `format` (table/json/csv) |
 
 **Return format notes:**
@@ -77,9 +79,11 @@ These tools call both APIs internally and return unified results with computed `
 
 | Tool | What It Does | Validation |
 |------|-------------|------------|
-| `draft_campaign` | Create full campaign structure (budget + campaign + ad group + keywords + geo/language targeting) | `campaign_name`, `daily_budget`, `bidding_strategy`, `geo_target_ids` (REQUIRED), `language_ids` (REQUIRED), keywords validated |
+| `draft_campaign` | Create full campaign structure — for Search: budget + campaign + ad group + keywords; for PMax: budget + campaign + asset group + text assets | `campaign_name`, `daily_budget`, `bidding_strategy`, `geo_target_ids` (REQUIRED), `language_ids` (REQUIRED); for PMax: `channel_type="PERFORMANCE_MAX"`, `asset_group` (REQUIRED) |
 | `update_campaign` | Modify existing campaign settings — bid strategy, budget, geo targets, language targets | `campaign_id` (REQUIRED), plus any of: `bidding_strategy`, `daily_budget`, `geo_target_ids`, `language_ids` |
 | `draft_responsive_search_ad` | Create RSA preview (does NOT publish) | 3-15 headlines (≤30 chars), 2-4 descriptions (≤90 chars), final_url required, path1/path2 (≤15 chars each) |
+| `draft_asset_group` | Create asset group for existing PMax campaign (does NOT publish) | `campaign_id`, `name`, `final_urls`, `headlines` (min 3, ≤30 chars), `long_headline` (≤90 chars), `descriptions` (min 2, ≤90 chars), `business_name` (≤25 chars), `image_asset_ids` (optional) |
+| `upload_image_asset` | Upload image from URL to create Google Ads Image Asset | `image_url`, `asset_name` (optional); returns `asset_id` for use in `draft_asset_group` |
 | `draft_sitelinks` | Create sitelink extensions for a campaign (does NOT publish) | `campaign_id`, `sitelinks` list of {link_text ≤25 chars, final_url, description1 ≤35 chars, description2 ≤35 chars} |
 | `draft_keywords` | Propose keyword additions (does NOT add) | Each keyword needs `text` and `match_type` (EXACT/PHRASE/BROAD) |
 | `add_negative_keywords` | Propose negative keywords (does NOT add) | `campaign_id`, keyword list, `match_type` |
@@ -98,6 +102,8 @@ These tools call both APIs internally and return unified results with computed `
 - New campaigns and RSAs are created as PAUSED — user must explicitly enable them after review.
 - `draft_campaign` REQUIRES `geo_target_ids` and `language_ids` — campaigns without targeting waste budget. The tool rejects drafts with missing targeting.
 - `draft_campaign` enforces the `max_daily_budget` safety cap, rejects BROAD match + non-Smart Bidding, and warns if budget is below 5x target CPA.
+- `draft_campaign` with `channel_type="PERFORMANCE_MAX"` requires `asset_group` parameter and rejects keywords (PMax doesn't use them). Only Smart Bidding strategies are allowed (MAXIMIZE_CONVERSIONS, MAXIMIZE_CONVERSION_VALUE, TARGET_CPA, TARGET_ROAS).
+- `draft_asset_group` warns if no `image_asset_ids` are provided — PMax campaigns need images to serve. Use `upload_image_asset` first.
 - `update_campaign` replaces geo/language targets entirely (not append). Pass the full desired list.
 - `remove_entity` is IRREVERSIBLE — always prefer `pause_entity` unless the user explicitly wants permanent removal. Removal triggers double confirmation in the safety layer.
 - `remove_entity` supports `entity_type` values: "campaign", "ad_group", "ad", "keyword", "negative_keyword", "campaign_asset". Use "negative_keyword" to remove campaign-level negative keywords. Use "campaign_asset" to remove sitelinks and other asset links from a campaign.
@@ -211,6 +217,40 @@ Most websites (especially in the EU) use a GDPR cookie consent banner. This has 
    - Add sitelinks via `draft_sitelinks` (at least 4 recommended)
    - Enable the campaign via `enable_entity` only after ads and sitelinks are in place
 8. Wait for explicit user approval before calling `confirm_and_apply`
+
+### When user wants to create a Performance Max campaign
+
+1. Call `get_campaign_performance` to understand the existing campaign structure — avoid duplicate campaign names
+2. **Pre-write checks:**
+   - PMax ONLY supports Smart Bidding: MAXIMIZE_CONVERSIONS (recommended), MAXIMIZE_CONVERSION_VALUE, TARGET_CPA, TARGET_ROAS
+   - PMax does NOT use keywords — they use audience signals instead
+   - Geo and language targeting is still REQUIRED
+   - Does the account have conversion tracking working? PMax relies heavily on conversion data — without it, the campaign will underperform
+3. Gather asset group content from the user or the codebase:
+   - 3+ headlines (≤30 chars each)
+   - 1 long headline (≤90 chars)
+   - 2+ descriptions (≤90 chars, at least one ≤60 chars)
+   - Business name (≤25 chars)
+   - Landing page URLs (verify they work)
+4. **Images are required but handled separately:**
+   - PMax needs: 1 landscape image (1.91:1, min 600x314), 1 square image (1:1, min 300x300), 1 logo (1:1, min 128x128)
+   - Use `upload_image_asset` to upload each image → get `asset_id` values
+   - Pass `image_asset_ids` in the asset_group parameter
+   - If images aren't ready yet, create the campaign without them (it will be PAUSED anyway) and add them later via `draft_asset_group`
+5. Call `draft_campaign` with `channel_type="PERFORMANCE_MAX"`, bidding strategy, geo/language targets, and the `asset_group` dict
+6. Present the preview — emphasize the campaign is PAUSED, confirm targeting and asset content
+7. After creation, remind the user to:
+   - Upload images via `upload_image_asset` if not already done
+   - Add additional asset groups via `draft_asset_group` if needed
+   - Enable the campaign only after all required assets are in place
+8. Wait for explicit user approval before calling `confirm_and_apply`
+
+### When user asks about Performance Max asset group performance
+
+1. Call `get_asset_group_performance` for the relevant date range — shows all asset groups with metrics
+2. For a specific asset group, call `get_asset_group_assets` with the `asset_group_id` to see individual asset performance labels (BEST, GOOD, LOW, LEARNING)
+3. Recommend replacing LOW-performing assets and creating more variations of BEST-performing ones
+4. Check `ad_strength` — if below GOOD, suggest adding more diverse headlines and descriptions
 
 ### When user wants to change campaign settings (bid strategy, targeting, budget)
 

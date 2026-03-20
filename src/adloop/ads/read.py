@@ -181,6 +181,63 @@ def get_search_terms(
     return {"search_terms": rows, "total_search_terms": len(rows)}
 
 
+def get_asset_group_performance(
+    config: AdLoopConfig,
+    *,
+    customer_id: str = "",
+    date_range_start: str = "",
+    date_range_end: str = "",
+) -> dict:
+    """Get asset group performance metrics for Performance Max campaigns."""
+    from adloop.ads.gaql import execute_query
+
+    date_clause = _date_clause(date_range_start, date_range_end)
+
+    query = f"""
+        SELECT asset_group.id, asset_group.name, asset_group.status,
+               asset_group.ad_strength, asset_group.campaign,
+               asset_group.primary_status, asset_group.primary_status_reasons,
+               metrics.impressions, metrics.clicks, metrics.cost_micros,
+               metrics.conversions, metrics.conversions_value
+        FROM asset_group
+        WHERE asset_group.status != 'REMOVED'
+          {date_clause}
+        ORDER BY metrics.cost_micros DESC
+    """
+
+    rows = execute_query(config, customer_id, query)
+    _enrich_cost_fields(rows)
+
+    return {"asset_groups": rows, "total_asset_groups": len(rows)}
+
+
+def get_asset_group_assets(
+    config: AdLoopConfig,
+    *,
+    customer_id: str = "",
+    asset_group_id: str = "",
+) -> dict:
+    """List assets assigned to an asset group with their performance labels."""
+    from adloop.ads.gaql import execute_query
+
+    if not asset_group_id:
+        return {"error": "asset_group_id is required"}
+
+    query = f"""
+        SELECT asset_group_asset.asset_group, asset_group_asset.asset,
+               asset_group_asset.field_type, asset_group_asset.status,
+               asset_group_asset.performance_label,
+               asset.name, asset.type, asset.text_asset.text,
+               asset.image_asset.full_size.url
+        FROM asset_group_asset
+        WHERE asset_group.id = {asset_group_id}
+          AND asset_group_asset.status != 'REMOVED'
+    """
+
+    rows = execute_query(config, customer_id, query)
+    return {"assets": rows, "total_assets": len(rows)}
+
+
 def get_negative_keywords(
     config: AdLoopConfig,
     *,

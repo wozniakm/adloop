@@ -427,6 +427,50 @@ def attribution_check(
 
 @mcp.tool(annotations=_READONLY)
 @_safe
+def get_asset_group_performance(
+    customer_id: str = "",
+    date_range_start: str = "",
+    date_range_end: str = "",
+) -> dict:
+    """Get asset group performance metrics for Performance Max campaigns.
+
+    Returns: asset group name, status, ad strength, primary status,
+    impressions, clicks, cost, conversions for each asset group.
+    Date format: "YYYY-MM-DD". Empty = last 30 days.
+    """
+    from adloop.ads.read import get_asset_group_performance as _impl
+
+    return _impl(
+        _config,
+        customer_id=customer_id or _config.ads.customer_id,
+        date_range_start=date_range_start,
+        date_range_end=date_range_end,
+    )
+
+
+@mcp.tool(annotations=_READONLY)
+@_safe
+def get_asset_group_assets(
+    asset_group_id: str,
+    customer_id: str = "",
+) -> dict:
+    """List all assets in an asset group with their performance labels.
+
+    Returns: asset field type, status, performance label, text content
+    (for text assets), and image URL (for image assets).
+    Use get_asset_group_performance first to find asset_group_id values.
+    """
+    from adloop.ads.read import get_asset_group_assets as _impl
+
+    return _impl(
+        _config,
+        customer_id=customer_id or _config.ads.customer_id,
+        asset_group_id=asset_group_id,
+    )
+
+
+@mcp.tool(annotations=_READONLY)
+@_safe
 def run_gaql(
     query: str,
     customer_id: str = "",
@@ -468,24 +512,29 @@ def draft_campaign(
     channel_type: str = "SEARCH",
     ad_group_name: str = "",
     keywords: list[dict] | None = None,
+    asset_group: dict | None = None,
 ) -> dict:
     """Draft a full campaign structure — returns a PREVIEW, does NOT create anything.
 
-    Creates: CampaignBudget + Campaign (PAUSED) + AdGroup + optional Keywords
-    + geo targeting + language targeting.
-    Ads are NOT included — use draft_responsive_search_ad after the campaign exists.
+    For Search campaigns: Creates CampaignBudget + Campaign (PAUSED) + AdGroup
+    + optional Keywords + geo targeting + language targeting.
+
+    For Performance Max campaigns (channel_type="PERFORMANCE_MAX"):
+    Creates CampaignBudget + Campaign (PAUSED) + AssetGroup with text assets
+    + geo targeting + language targeting. Requires asset_group parameter.
 
     bidding_strategy: MAXIMIZE_CONVERSIONS | TARGET_CPA | TARGET_ROAS |
                       MAXIMIZE_CONVERSION_VALUE | TARGET_SPEND | MANUAL_CPC
+                      (PMax only supports the first four)
     target_cpa: required if bidding_strategy is TARGET_CPA (in account currency)
     target_roas: required if bidding_strategy is TARGET_ROAS
     keywords: list of {"text": "keyword", "match_type": "EXACT|PHRASE|BROAD"}
+              (NOT supported for Performance Max)
+    asset_group: dict for PMax — {name, final_urls, headlines (min 3, ≤30 chars),
+                 long_headline (≤90 chars), descriptions (min 2, ≤90 chars),
+                 business_name (≤25 chars), path1, path2, image_asset_ids}
     geo_target_ids: REQUIRED list of geo target constant IDs
-        Common: "2276" Germany, "2040" Austria, "2756" Switzerland, "2840" USA,
-        "2826" UK, "2250" France. Full list: Google Ads API geo target constants.
     language_ids: REQUIRED list of language constant IDs
-        Common: "1001" German, "1000" English, "1002" French, "1004" Spanish,
-        "1014" Portuguese. Full list: Google Ads API language constants.
 
     Call confirm_and_apply with the returned plan_id to execute.
     """
@@ -504,6 +553,7 @@ def draft_campaign(
         keywords=keywords,
         geo_target_ids=geo_target_ids,
         language_ids=language_ids,
+        asset_group=asset_group,
     )
 
 
@@ -742,6 +792,84 @@ def draft_sitelinks(
         customer_id=customer_id or _config.ads.customer_id,
         campaign_id=campaign_id,
         sitelinks=sitelinks,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe
+def draft_asset_group(
+    campaign_id: str,
+    name: str,
+    final_urls: list[str],
+    headlines: list[str],
+    long_headline: str,
+    descriptions: list[str],
+    business_name: str,
+    customer_id: str = "",
+    path1: str = "",
+    path2: str = "",
+    image_asset_ids: list[str] | None = None,
+) -> dict:
+    """Draft an asset group for an existing Performance Max campaign — returns a PREVIEW.
+
+    Creates text assets (headlines, descriptions, business name) and links them
+    to a new asset group in the specified PMax campaign.
+
+    campaign_id: the PMax campaign to add the asset group to
+    name: asset group name
+    final_urls: list of landing page URLs
+    headlines: 3-15 headlines (max 30 chars each)
+    long_headline: 1 long headline (max 90 chars)
+    descriptions: 2-5 descriptions (max 90 chars each, at least one ≤60 chars)
+    business_name: your business name (max 25 chars)
+    path1/path2: optional display URL paths (max 15 chars each)
+    image_asset_ids: optional list of existing image asset IDs (from upload_image_asset)
+
+    Call confirm_and_apply with the returned plan_id to execute.
+    """
+    from adloop.ads.write import draft_asset_group as _impl
+
+    return _impl(
+        _config,
+        customer_id=customer_id or _config.ads.customer_id,
+        campaign_id=campaign_id,
+        name=name,
+        final_urls=final_urls,
+        headlines=headlines,
+        long_headline=long_headline,
+        descriptions=descriptions,
+        business_name=business_name,
+        path1=path1,
+        path2=path2,
+        image_asset_ids=image_asset_ids,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe
+def upload_image_asset(
+    image_url: str,
+    customer_id: str = "",
+    asset_name: str = "",
+) -> dict:
+    """Upload an image from a URL to create a Google Ads Image Asset.
+
+    Downloads the image and creates an Asset resource in Google Ads.
+    Returns an asset_id that can be passed to draft_asset_group(image_asset_ids=[...]).
+
+    Supported formats: JPEG, PNG, GIF. Max size: 5 MB.
+    For Performance Max, you need:
+    - 1 landscape marketing image (1.91:1, min 600x314)
+    - 1 square marketing image (1:1, min 300x300)
+    - 1 logo (1:1, min 128x128)
+    """
+    from adloop.ads.assets import upload_image_asset as _impl
+
+    return _impl(
+        _config,
+        customer_id=customer_id or _config.ads.customer_id,
+        image_url=image_url,
+        asset_name=asset_name,
     )
 
 

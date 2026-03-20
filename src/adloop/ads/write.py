@@ -304,12 +304,18 @@ def draft_campaign(
     keywords: list[dict] | None = None,
     geo_target_ids: list[str] | None = None,
     language_ids: list[str] | None = None,
+    asset_group: dict | None = None,
 ) -> dict:
     """Draft a full campaign structure — returns preview, does NOT execute.
 
-    Creates: CampaignBudget + Campaign (PAUSED) + AdGroup + optional Keywords
-    + geo targeting + language targeting.
-    Ads are NOT included — use draft_responsive_search_ad separately.
+    For Search campaigns: Creates CampaignBudget + Campaign (PAUSED) + AdGroup
+    + optional Keywords + geo targeting + language targeting.
+
+    For Performance Max campaigns: Creates CampaignBudget + Campaign (PAUSED)
+    + AssetGroup with text assets + geo targeting + language targeting.
+    Requires asset_group parameter with: name, final_urls, headlines (min 3,
+    ≤30 chars), long_headline (1, ≤90 chars), descriptions (min 2, ≤90 chars,
+    at least one ≤60 chars), business_name (≤25 chars).
 
     geo_target_ids: list of geo target constant IDs (e.g. ["2276"] for Germany,
         ["2840"] for USA). REQUIRED — campaigns must target specific countries.
@@ -339,6 +345,7 @@ def draft_campaign(
         keywords=keywords,
         geo_target_ids=geo_target_ids,
         language_ids=language_ids,
+        asset_group=asset_group,
     )
     if errors:
         return {"error": "Validation failed", "details": errors}
@@ -348,22 +355,28 @@ def draft_campaign(
     except SafetyViolation as e:
         return {"error": str(e)}
 
+    changes = {
+        "campaign_name": campaign_name,
+        "daily_budget": daily_budget,
+        "bidding_strategy": bidding_strategy.upper(),
+        "target_cpa": target_cpa if target_cpa else None,
+        "target_roas": target_roas if target_roas else None,
+        "channel_type": channel_type.upper(),
+        "geo_target_ids": geo_target_ids or [],
+        "language_ids": language_ids or [],
+    }
+
+    if channel_type.upper() == "PERFORMANCE_MAX":
+        changes["asset_group"] = asset_group
+    else:
+        changes["ad_group_name"] = ad_group_name or campaign_name
+        changes["keywords"] = keywords
+
     plan = ChangePlan(
         operation="create_campaign",
         entity_type="campaign",
         customer_id=customer_id,
-        changes={
-            "campaign_name": campaign_name,
-            "daily_budget": daily_budget,
-            "bidding_strategy": bidding_strategy.upper(),
-            "target_cpa": target_cpa if target_cpa else None,
-            "target_roas": target_roas if target_roas else None,
-            "channel_type": channel_type.upper(),
-            "ad_group_name": ad_group_name or campaign_name,
-            "keywords": keywords,
-            "geo_target_ids": geo_target_ids or [],
-            "language_ids": language_ids or [],
-        },
+        changes=changes,
     )
     store_plan(plan)
     preview = plan.to_preview()
@@ -473,6 +486,99 @@ def update_campaign(
         entity_id=campaign_id,
         customer_id=customer_id,
         changes=changes,
+    )
+    store_plan(plan)
+    preview = plan.to_preview()
+    if warnings:
+        preview["warnings"] = warnings
+    return preview
+
+
+def draft_asset_group(
+    config: AdLoopConfig,
+    *,
+    customer_id: str = "",
+    campaign_id: str = "",
+    name: str = "",
+    final_urls: list[str] | None = None,
+    headlines: list[str] | None = None,
+    long_headline: str = "",
+    descriptions: list[str] | None = None,
+    business_name: str = "",
+    path1: str = "",
+    path2: str = "",
+    image_asset_ids: list[str] | None = None,
+) -> dict:
+    """Draft an asset group for an existing Performance Max campaign.
+
+    Returns a preview — call confirm_and_apply to execute.
+    Requires at least: name, final_urls, 3 headlines (≤30 chars),
+    1 long_headline (≤90 chars), 2 descriptions (≤90 chars, one ≤60),
+    business_name (≤25 chars).
+
+    image_asset_ids: optional list of existing image asset IDs to link.
+    """
+    from adloop.safety.guards import SafetyViolation, check_blocked_operation
+    from adloop.safety.preview import ChangePlan, store_plan
+
+    try:
+        check_blocked_operation("create_asset_group", config.safety)
+    except SafetyViolation as e:
+        return {"error": str(e)}
+
+    errors = []
+    warnings = []
+
+    if not campaign_id:
+        errors.append("campaign_id is required")
+    if not name or not name.strip():
+        errors.append("name is required")
+
+    asset_group_data = {
+        "name": name.strip() if name else "",
+        "final_urls": final_urls or [],
+        "headlines": headlines or [],
+        "long_headline": long_headline,
+        "descriptions": descriptions or [],
+        "business_name": business_name,
+        "path1": path1,
+        "path2": path2,
+    }
+    errors.extend(_validate_asset_group(asset_group_data))
+
+    # Validate URLs
+    if final_urls:
+        url_checks = _validate_urls(final_urls)
+        bad_urls = {u: err for u, err in url_checks.items() if err}
+        if bad_urls:
+            errors.extend(
+                f"final_url '{url}' is not reachable: {err}"
+                for url, err in bad_urls.items()
+            )
+
+    if errors:
+        return {"error": "Validation failed", "details": errors}
+
+    if not image_asset_ids:
+        warnings.append(
+            "No image assets provided. Performance Max campaigns require at least "
+            "1 landscape marketing image (1.91:1), 1 square marketing image (1:1), "
+            "and 1 logo (1:1) to serve. Use upload_image_asset to create image "
+            "assets, then pass their IDs here."
+        )
+
+    plan = ChangePlan(
+        operation="create_asset_group",
+        entity_type="asset_group",
+        entity_id=campaign_id,
+        customer_id=customer_id,
+        changes={
+            "campaign_id": campaign_id,
+            "asset_group": {
+                **asset_group_data,
+                "image_asset_ids": image_asset_ids or [],
+            },
+        },
     )
     store_plan(plan)
     preview = plan.to_preview()
@@ -773,6 +879,14 @@ _VALID_BIDDING_STRATEGIES = {
 _VALID_CHANNEL_TYPES = {"SEARCH", "DISPLAY", "SHOPPING", "VIDEO", "PERFORMANCE_MAX"}
 
 
+_PMAX_VALID_BIDDING = {
+    "MAXIMIZE_CONVERSIONS",
+    "MAXIMIZE_CONVERSION_VALUE",
+    "TARGET_CPA",
+    "TARGET_ROAS",
+}
+
+
 def _validate_campaign(
     config: AdLoopConfig,
     *,
@@ -785,6 +899,7 @@ def _validate_campaign(
     keywords: list[dict] | None,
     geo_target_ids: list[str] | None,
     language_ids: list[str] | None,
+    asset_group: dict | None = None,
 ) -> tuple[list[str], list[str]]:
     """Validate campaign draft inputs. Returns (errors, warnings)."""
     errors = []
@@ -806,43 +921,76 @@ def _validate_campaign(
         )
 
     bs = bidding_strategy.upper()
-    if bs not in _VALID_BIDDING_STRATEGIES:
-        errors.append(
-            f"bidding_strategy must be one of {sorted(_VALID_BIDDING_STRATEGIES)}, "
-            f"got '{bidding_strategy}'"
-        )
-    if bs == "TARGET_CPA" and not target_cpa:
-        errors.append("target_cpa is required when bidding_strategy is TARGET_CPA")
-    if bs == "TARGET_ROAS" and not target_roas:
-        errors.append("target_roas is required when bidding_strategy is TARGET_ROAS")
-
     ct = channel_type.upper()
+
     if ct not in _VALID_CHANNEL_TYPES:
         errors.append(
             f"channel_type must be one of {sorted(_VALID_CHANNEL_TYPES)}, "
             f"got '{channel_type}'"
         )
 
-    if keywords:
-        has_broad = any(
-            kw.get("match_type", "").upper() == "BROAD" for kw in keywords
-        )
-        if has_broad and bs not in _SMART_BIDDING_STRATEGIES:
+    # --- Performance Max specific validation ---
+    if ct == "PERFORMANCE_MAX":
+        if bs not in _PMAX_VALID_BIDDING:
             errors.append(
-                f"BROAD match keywords require Smart Bidding "
-                f"(tCPA/tROAS/Maximize Conversions). "
-                f"'{bidding_strategy}' is not a Smart Bidding strategy. "
-                f"Use PHRASE or EXACT match instead."
+                f"Performance Max campaigns only support "
+                f"{sorted(_PMAX_VALID_BIDDING)} bidding strategies, "
+                f"got '{bidding_strategy}'"
             )
-        for i, kw in enumerate(keywords):
-            if not kw.get("text"):
-                errors.append(f"Keyword {i + 1} has no text")
-            mt = kw.get("match_type", "").upper()
-            if mt not in _VALID_MATCH_TYPES:
+        if keywords:
+            errors.append(
+                "Performance Max campaigns do not use keywords. "
+                "Remove the keywords parameter. PMax uses audience signals instead."
+            )
+        if not asset_group:
+            errors.append(
+                "asset_group is required for Performance Max campaigns. "
+                "Provide: name, final_urls, headlines (min 3), long_headline, "
+                "descriptions (min 2), business_name."
+            )
+        else:
+            errors.extend(_validate_asset_group(asset_group))
+
+        # PMax always uses smart bidding, so MANUAL_CPC warning not applicable
+    else:
+        # --- Search/Display/etc. validation ---
+        if bs not in _VALID_BIDDING_STRATEGIES:
+            errors.append(
+                f"bidding_strategy must be one of {sorted(_VALID_BIDDING_STRATEGIES)}, "
+                f"got '{bidding_strategy}'"
+            )
+
+        if keywords:
+            has_broad = any(
+                kw.get("match_type", "").upper() == "BROAD" for kw in keywords
+            )
+            if has_broad and bs not in _SMART_BIDDING_STRATEGIES:
                 errors.append(
-                    f"Keyword {i + 1} has invalid match_type '{mt}' "
-                    "(must be EXACT, PHRASE, or BROAD)"
+                    f"BROAD match keywords require Smart Bidding "
+                    f"(tCPA/tROAS/Maximize Conversions). "
+                    f"'{bidding_strategy}' is not a Smart Bidding strategy. "
+                    f"Use PHRASE or EXACT match instead."
                 )
+            for i, kw in enumerate(keywords):
+                if not kw.get("text"):
+                    errors.append(f"Keyword {i + 1} has no text")
+                mt = kw.get("match_type", "").upper()
+                if mt not in _VALID_MATCH_TYPES:
+                    errors.append(
+                        f"Keyword {i + 1} has invalid match_type '{mt}' "
+                        "(must be EXACT, PHRASE, or BROAD)"
+                    )
+
+        if bs == "MANUAL_CPC":
+            warnings.append(
+                "MANUAL_CPC bidding requires constant monitoring. Consider using "
+                "MAXIMIZE_CONVERSIONS or TARGET_CPA for automated optimization."
+            )
+
+    if bs == "TARGET_CPA" and not target_cpa:
+        errors.append("target_cpa is required when bidding_strategy is TARGET_CPA")
+    if bs == "TARGET_ROAS" and not target_roas:
+        errors.append("target_roas is required when bidding_strategy is TARGET_ROAS")
 
     if target_cpa > 0 and daily_budget < 5 * target_cpa:
         warnings.append(
@@ -851,13 +999,73 @@ def _validate_campaign(
             f"(€{5 * target_cpa:.2f}/day) for sufficient learning data."
         )
 
-    if bs == "MANUAL_CPC":
-        warnings.append(
-            "MANUAL_CPC bidding requires constant monitoring. Consider using "
-            "MAXIMIZE_CONVERSIONS or TARGET_CPA for automated optimization."
+    return errors, warnings
+
+
+def _validate_asset_group(asset_group: dict) -> list[str]:
+    """Validate asset group fields for Performance Max campaigns."""
+    errors = []
+
+    name = asset_group.get("name", "").strip()
+    if not name:
+        errors.append("asset_group.name is required")
+
+    final_urls = asset_group.get("final_urls") or []
+    if not final_urls:
+        errors.append("asset_group.final_urls is required (at least one URL)")
+
+    headlines = asset_group.get("headlines") or []
+    if len(headlines) < 3:
+        errors.append(f"asset_group.headlines needs at least 3, got {len(headlines)}")
+    if len(headlines) > 15:
+        errors.append(f"asset_group.headlines maximum is 15, got {len(headlines)}")
+    for i, h in enumerate(headlines):
+        if len(h) > 30:
+            errors.append(
+                f"asset_group headline {i + 1} exceeds 30 chars ({len(h)}): '{h}'"
+            )
+
+    long_headline = asset_group.get("long_headline", "").strip()
+    if not long_headline:
+        errors.append("asset_group.long_headline is required (1, ≤90 chars)")
+    elif len(long_headline) > 90:
+        errors.append(
+            f"asset_group.long_headline exceeds 90 chars ({len(long_headline)}): "
+            f"'{long_headline}'"
         )
 
-    return errors, warnings
+    descriptions = asset_group.get("descriptions") or []
+    if len(descriptions) < 2:
+        errors.append(
+            f"asset_group.descriptions needs at least 2, got {len(descriptions)}"
+        )
+    if len(descriptions) > 5:
+        errors.append(
+            f"asset_group.descriptions maximum is 5, got {len(descriptions)}"
+        )
+    has_short_desc = False
+    for i, d in enumerate(descriptions):
+        if len(d) > 90:
+            errors.append(
+                f"asset_group description {i + 1} exceeds 90 chars ({len(d)}): '{d}'"
+            )
+        if len(d) <= 60:
+            has_short_desc = True
+    if descriptions and not has_short_desc:
+        errors.append(
+            "At least one description must be ≤60 characters for Performance Max"
+        )
+
+    business_name = asset_group.get("business_name", "").strip()
+    if not business_name:
+        errors.append("asset_group.business_name is required (≤25 chars)")
+    elif len(business_name) > 25:
+        errors.append(
+            f"asset_group.business_name exceeds 25 chars ({len(business_name)}): "
+            f"'{business_name}'"
+        )
+
+    return errors
 
 
 def _validate_keywords(ad_group_id: str, keywords: list[dict]) -> list[str]:
@@ -937,6 +1145,7 @@ def _execute_plan(config: AdLoopConfig, plan: object) -> dict:
         "enable_entity": _apply_status_change,
         "remove_entity": _apply_remove,
         "create_sitelinks": _apply_create_sitelinks,
+        "create_asset_group": _apply_create_asset_group,
     }
 
     handler = dispatch.get(plan.operation)
@@ -959,7 +1168,15 @@ def _execute_plan(config: AdLoopConfig, plan: object) -> dict:
 
 
 def _apply_create_campaign(client: object, cid: str, changes: dict) -> dict:
-    """Create campaign + budget + ad group + optional keywords atomically."""
+    """Create campaign + budget + (ad group | asset group) atomically."""
+    channel = changes.get("channel_type", "SEARCH")
+    if channel == "PERFORMANCE_MAX":
+        return _apply_create_pmax_campaign(client, cid, changes)
+    return _apply_create_search_campaign(client, cid, changes)
+
+
+def _apply_create_search_campaign(client: object, cid: str, changes: dict) -> dict:
+    """Create Search campaign + budget + ad group + optional keywords atomically."""
     service = client.get_service("GoogleAdsService")
     campaign_service = client.get_service("CampaignService")
     budget_service = client.get_service("CampaignBudgetService")
@@ -985,41 +1202,17 @@ def _apply_create_campaign(client: object, cid: str, changes: dict) -> dict:
     campaign.campaign_budget = budget_service.campaign_budget_path(cid, "-1")
     campaign.status = client.enums.CampaignStatusEnum.PAUSED
 
-    channel = changes.get("channel_type", "SEARCH")
     campaign.advertising_channel_type = getattr(
-        client.enums.AdvertisingChannelTypeEnum, channel
+        client.enums.AdvertisingChannelTypeEnum,
+        changes.get("channel_type", "SEARCH"),
     )
 
-    bs = changes["bidding_strategy"]
-    if bs == "MAXIMIZE_CONVERSIONS":
-        campaign.maximize_conversions.target_cpa_micros = 0
-        if changes.get("target_cpa"):
-            campaign.maximize_conversions.target_cpa_micros = int(
-                changes["target_cpa"] * 1_000_000
-            )
-    elif bs == "TARGET_CPA":
-        campaign.maximize_conversions.target_cpa_micros = int(
-            changes["target_cpa"] * 1_000_000
-        )
-    elif bs == "MAXIMIZE_CONVERSION_VALUE":
-        campaign.maximize_conversion_value.target_roas = 0
-        if changes.get("target_roas"):
-            campaign.maximize_conversion_value.target_roas = changes["target_roas"]
-    elif bs == "TARGET_ROAS":
-        campaign.maximize_conversion_value.target_roas = changes["target_roas"]
-    elif bs == "TARGET_SPEND":
-        campaign.target_spend.target_spend_micros = 0
-    elif bs == "MANUAL_CPC":
-        campaign.manual_cpc.enhanced_cpc_enabled = False
+    _set_bidding_strategy(client, campaign, changes)
 
     campaign.network_settings.target_google_search = True
     campaign.network_settings.target_search_network = False
     campaign.network_settings.target_content_network = False
 
-    # EU political advertising declaration — required for campaigns that may
-    # serve in EU countries. This is an ENUM, not a bool. Value 3 means
-    # "does not contain EU political advertising" (the default for most users).
-    # Setting False/0 maps to UNSPECIFIED which proto3 strips from the wire.
     campaign.contains_eu_political_advertising = (
         client.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
     )
@@ -1049,31 +1242,16 @@ def _apply_create_campaign(client: object, cid: str, changes: dict) -> dict:
         operations.append(kw_op)
 
     # 5. Geo targeting (CampaignCriterion referencing campaign -2)
-    for geo_id in changes.get("geo_target_ids") or []:
-        geo_op = client.get_type("MutateOperation")
-        geo_criterion = geo_op.campaign_criterion_operation.create
-        geo_criterion.campaign = campaign_service.campaign_path(cid, "-2")
-        geo_criterion.location.geo_target_constant = (
-            f"geoTargetConstants/{geo_id}"
-        )
-        operations.append(geo_op)
+    _append_geo_targeting(client, operations, cid, changes)
 
     # 6. Language targeting (CampaignCriterion referencing campaign -2)
-    for lang_id in changes.get("language_ids") or []:
-        lang_op = client.get_type("MutateOperation")
-        lang_criterion = lang_op.campaign_criterion_operation.create
-        lang_criterion.campaign = campaign_service.campaign_path(cid, "-2")
-        lang_criterion.language.language_constant = (
-            f"languageConstants/{lang_id}"
-        )
-        operations.append(lang_op)
+    _append_language_targeting(client, operations, cid, changes)
 
     response = service.mutate(customer_id=cid, mutate_operations=operations)
 
     results = {}
     num_keywords = len(kw_list)
     num_geo = len(changes.get("geo_target_ids") or [])
-    num_lang = len(changes.get("language_ids") or [])
     for i, resp in enumerate(response.mutate_operation_responses):
         resp_type = resp.WhichOneof("response")
         if resp_type:
@@ -1093,6 +1271,221 @@ def _apply_create_campaign(client: object, cid: str, changes: dict) -> dict:
                 results.setdefault("language_targets", []).append(resource)
 
     return results
+
+
+def _apply_create_pmax_campaign(client: object, cid: str, changes: dict) -> dict:
+    """Create Performance Max campaign + asset group + text assets atomically.
+
+    Operation order: Budget → Campaign → GeoTargeting → LanguageTargeting →
+    TextAssets → AssetGroup → AssetGroupAssets
+    """
+    service = client.get_service("GoogleAdsService")
+    campaign_service = client.get_service("CampaignService")
+    budget_service = client.get_service("CampaignBudgetService")
+    asset_service = client.get_service("AssetService")
+    asset_group_service = client.get_service("AssetGroupService")
+
+    operations = []
+    ag = changes["asset_group"]
+
+    # 1. CampaignBudget (temp ID: -1)
+    budget_op = client.get_type("MutateOperation")
+    budget = budget_op.campaign_budget_operation.create
+    budget.resource_name = budget_service.campaign_budget_path(cid, "-1")
+    budget.name = f"Budget - {changes['campaign_name']}"
+    budget.amount_micros = int(changes["daily_budget"] * 1_000_000)
+    budget.delivery_method = client.enums.BudgetDeliveryMethodEnum.STANDARD
+    budget.explicitly_shared = False
+    operations.append(budget_op)
+
+    # 2. Campaign (temp ID: -2) — no network_settings for PMax
+    campaign_op = client.get_type("MutateOperation")
+    campaign = campaign_op.campaign_operation.create
+    campaign.resource_name = campaign_service.campaign_path(cid, "-2")
+    campaign.name = changes["campaign_name"]
+    campaign.campaign_budget = budget_service.campaign_budget_path(cid, "-1")
+    campaign.status = client.enums.CampaignStatusEnum.PAUSED
+    campaign.advertising_channel_type = (
+        client.enums.AdvertisingChannelTypeEnum.PERFORMANCE_MAX
+    )
+    _set_bidding_strategy(client, campaign, changes)
+    campaign.contains_eu_political_advertising = (
+        client.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
+    )
+    operations.append(campaign_op)
+
+    # 3. Geo targeting
+    _append_geo_targeting(client, operations, cid, changes)
+
+    # 4. Language targeting
+    _append_language_targeting(client, operations, cid, changes)
+
+    # 5. Text Assets (temp IDs starting at -10)
+    # Build a list of (temp_id, field_type) for AssetGroupAsset linking
+    asset_links = []
+    next_temp = -10
+
+    # Headlines
+    for text in ag.get("headlines", []):
+        _append_text_asset(client, operations, asset_service, cid, next_temp, text)
+        asset_links.append((next_temp, "HEADLINE"))
+        next_temp -= 1
+
+    # Long headline
+    long_headline = ag.get("long_headline", "")
+    if long_headline:
+        _append_text_asset(
+            client, operations, asset_service, cid, next_temp, long_headline
+        )
+        asset_links.append((next_temp, "LONG_HEADLINE"))
+        next_temp -= 1
+
+    # Descriptions
+    for text in ag.get("descriptions", []):
+        _append_text_asset(client, operations, asset_service, cid, next_temp, text)
+        asset_links.append((next_temp, "DESCRIPTION"))
+        next_temp -= 1
+
+    # Business name
+    business_name = ag.get("business_name", "")
+    if business_name:
+        _append_text_asset(
+            client, operations, asset_service, cid, next_temp, business_name
+        )
+        asset_links.append((next_temp, "BUSINESS_NAME"))
+        next_temp -= 1
+
+    # 6. AssetGroup (temp ID: -3, references campaign -2)
+    ag_op = client.get_type("MutateOperation")
+    asset_group = ag_op.asset_group_operation.create
+    asset_group.resource_name = asset_group_service.asset_group_path(cid, "-3")
+    asset_group.name = ag["name"]
+    asset_group.campaign = campaign_service.campaign_path(cid, "-2")
+    asset_group.status = client.enums.AssetGroupStatusEnum.PAUSED
+
+    for url in ag.get("final_urls", []):
+        asset_group.final_urls.append(url)
+
+    if ag.get("path1"):
+        asset_group.path1 = ag["path1"]
+    if ag.get("path2"):
+        asset_group.path2 = ag["path2"]
+
+    operations.append(ag_op)
+
+    # 7. AssetGroupAsset links (connect assets to asset group)
+    for temp_id, field_type in asset_links:
+        link_op = client.get_type("MutateOperation")
+        aga = link_op.asset_group_asset_operation.create
+        aga.asset_group = asset_group_service.asset_group_path(cid, "-3")
+        aga.asset = asset_service.asset_path(cid, str(temp_id))
+        aga.field_type = getattr(client.enums.AssetFieldTypeEnum, field_type)
+        operations.append(link_op)
+
+    # Link existing image assets if provided
+    for image_asset_id in ag.get("image_asset_ids") or []:
+        link_op = client.get_type("MutateOperation")
+        aga = link_op.asset_group_asset_operation.create
+        aga.asset_group = asset_group_service.asset_group_path(cid, "-3")
+        aga.asset = asset_service.asset_path(cid, image_asset_id)
+        # Default to MARKETING_IMAGE; caller should specify field_type if needed
+        aga.field_type = client.enums.AssetFieldTypeEnum.MARKETING_IMAGE
+        operations.append(link_op)
+
+    response = service.mutate(customer_id=cid, mutate_operations=operations)
+
+    results = {"assets": [], "asset_group_assets": []}
+    for resp in response.mutate_operation_responses:
+        resp_type = resp.WhichOneof("response")
+        if not resp_type:
+            continue
+        inner = getattr(resp, resp_type)
+        resource = getattr(inner, "resource_name", str(inner))
+        if "campaignBudget" in resource:
+            results["campaign_budget"] = resource
+        elif "campaign" in resource and "asset" not in resource.split("/")[-1]:
+            results["campaign"] = resource
+        elif "assetGroupAsset" in resource:
+            results["asset_group_assets"].append(resource)
+        elif "assetGroup" in resource:
+            results["asset_group"] = resource
+        elif "asset" in resource:
+            results["assets"].append(resource)
+        else:
+            results.setdefault("other", []).append(resource)
+
+    return results
+
+
+def _set_bidding_strategy(client: object, campaign: object, changes: dict) -> None:
+    """Set bidding strategy fields on a campaign proto object."""
+    bs = changes["bidding_strategy"]
+    if bs == "MAXIMIZE_CONVERSIONS":
+        campaign.maximize_conversions.target_cpa_micros = 0
+        if changes.get("target_cpa"):
+            campaign.maximize_conversions.target_cpa_micros = int(
+                changes["target_cpa"] * 1_000_000
+            )
+    elif bs == "TARGET_CPA":
+        campaign.maximize_conversions.target_cpa_micros = int(
+            changes["target_cpa"] * 1_000_000
+        )
+    elif bs == "MAXIMIZE_CONVERSION_VALUE":
+        campaign.maximize_conversion_value.target_roas = 0
+        if changes.get("target_roas"):
+            campaign.maximize_conversion_value.target_roas = changes["target_roas"]
+    elif bs == "TARGET_ROAS":
+        campaign.maximize_conversion_value.target_roas = changes["target_roas"]
+    elif bs == "TARGET_SPEND":
+        campaign.target_spend.target_spend_micros = 0
+    elif bs == "MANUAL_CPC":
+        campaign.manual_cpc.enhanced_cpc_enabled = False
+
+
+def _append_geo_targeting(
+    client: object, operations: list, cid: str, changes: dict
+) -> None:
+    """Append geo targeting CampaignCriterion operations referencing campaign -2."""
+    campaign_service = client.get_service("CampaignService")
+    for geo_id in changes.get("geo_target_ids") or []:
+        geo_op = client.get_type("MutateOperation")
+        geo_criterion = geo_op.campaign_criterion_operation.create
+        geo_criterion.campaign = campaign_service.campaign_path(cid, "-2")
+        geo_criterion.location.geo_target_constant = (
+            f"geoTargetConstants/{geo_id}"
+        )
+        operations.append(geo_op)
+
+
+def _append_language_targeting(
+    client: object, operations: list, cid: str, changes: dict
+) -> None:
+    """Append language targeting CampaignCriterion operations referencing campaign -2."""
+    campaign_service = client.get_service("CampaignService")
+    for lang_id in changes.get("language_ids") or []:
+        lang_op = client.get_type("MutateOperation")
+        lang_criterion = lang_op.campaign_criterion_operation.create
+        lang_criterion.campaign = campaign_service.campaign_path(cid, "-2")
+        lang_criterion.language.language_constant = (
+            f"languageConstants/{lang_id}"
+        )
+        operations.append(lang_op)
+
+
+def _append_text_asset(
+    client: object,
+    operations: list,
+    asset_service: object,
+    cid: str,
+    temp_id: int,
+    text: str,
+) -> None:
+    """Append a text asset creation operation."""
+    op = client.get_type("MutateOperation")
+    asset = op.asset_operation.create
+    asset.resource_name = asset_service.asset_path(cid, str(temp_id))
+    asset.text_asset.text = text
+    operations.append(op)
 
 
 def _apply_update_campaign(client: object, cid: str, changes: dict) -> dict:
@@ -1476,6 +1869,101 @@ def _apply_status_change(
 
     response = mutate(customer_id=cid, operations=[operation])
     return {"resource_name": response.results[0].resource_name}
+
+
+def _apply_create_asset_group(client: object, cid: str, changes: dict) -> dict:
+    """Create an asset group with text assets for an existing PMax campaign."""
+    service = client.get_service("GoogleAdsService")
+    campaign_service = client.get_service("CampaignService")
+    asset_service = client.get_service("AssetService")
+    asset_group_service = client.get_service("AssetGroupService")
+
+    campaign_id = changes["campaign_id"]
+    ag = changes["asset_group"]
+    operations = []
+    asset_links = []
+    next_temp = -10
+
+    # 1. Text Assets
+    for text in ag.get("headlines", []):
+        _append_text_asset(client, operations, asset_service, cid, next_temp, text)
+        asset_links.append((next_temp, "HEADLINE"))
+        next_temp -= 1
+
+    long_headline = ag.get("long_headline", "")
+    if long_headline:
+        _append_text_asset(
+            client, operations, asset_service, cid, next_temp, long_headline
+        )
+        asset_links.append((next_temp, "LONG_HEADLINE"))
+        next_temp -= 1
+
+    for text in ag.get("descriptions", []):
+        _append_text_asset(client, operations, asset_service, cid, next_temp, text)
+        asset_links.append((next_temp, "DESCRIPTION"))
+        next_temp -= 1
+
+    business_name = ag.get("business_name", "")
+    if business_name:
+        _append_text_asset(
+            client, operations, asset_service, cid, next_temp, business_name
+        )
+        asset_links.append((next_temp, "BUSINESS_NAME"))
+        next_temp -= 1
+
+    # 2. AssetGroup (temp ID: -3, references real campaign)
+    ag_op = client.get_type("MutateOperation")
+    asset_group = ag_op.asset_group_operation.create
+    asset_group.resource_name = asset_group_service.asset_group_path(cid, "-3")
+    asset_group.name = ag["name"]
+    asset_group.campaign = campaign_service.campaign_path(cid, campaign_id)
+    asset_group.status = client.enums.AssetGroupStatusEnum.PAUSED
+
+    for url in ag.get("final_urls", []):
+        asset_group.final_urls.append(url)
+
+    if ag.get("path1"):
+        asset_group.path1 = ag["path1"]
+    if ag.get("path2"):
+        asset_group.path2 = ag["path2"]
+
+    operations.append(ag_op)
+
+    # 3. AssetGroupAsset links
+    for temp_id, field_type in asset_links:
+        link_op = client.get_type("MutateOperation")
+        aga = link_op.asset_group_asset_operation.create
+        aga.asset_group = asset_group_service.asset_group_path(cid, "-3")
+        aga.asset = asset_service.asset_path(cid, str(temp_id))
+        aga.field_type = getattr(client.enums.AssetFieldTypeEnum, field_type)
+        operations.append(link_op)
+
+    # Link existing image assets
+    for image_asset_id in ag.get("image_asset_ids") or []:
+        link_op = client.get_type("MutateOperation")
+        aga = link_op.asset_group_asset_operation.create
+        aga.asset_group = asset_group_service.asset_group_path(cid, "-3")
+        aga.asset = asset_service.asset_path(cid, image_asset_id)
+        aga.field_type = client.enums.AssetFieldTypeEnum.MARKETING_IMAGE
+        operations.append(link_op)
+
+    response = service.mutate(customer_id=cid, mutate_operations=operations)
+
+    results = {"assets": [], "asset_group_assets": []}
+    for resp in response.mutate_operation_responses:
+        resp_type = resp.WhichOneof("response")
+        if not resp_type:
+            continue
+        inner = getattr(resp, resp_type)
+        resource = getattr(inner, "resource_name", str(inner))
+        if "assetGroupAsset" in resource:
+            results["asset_group_assets"].append(resource)
+        elif "assetGroup" in resource:
+            results["asset_group"] = resource
+        elif "asset" in resource:
+            results["assets"].append(resource)
+
+    return results
 
 
 def _apply_create_sitelinks(client: object, cid: str, changes: dict) -> dict:
