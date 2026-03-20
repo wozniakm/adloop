@@ -17,7 +17,7 @@ python scripts/sync-rules.py  # Sync rules: .cursor/rules/ -> .claude/rules/
 ```
 src/adloop/
 ├── __init__.py        # Entry point — routes 'adloop init' vs MCP server
-├── server.py          # FastMCP server — 26 tool registrations
+├── server.py          # FastMCP server — 30 tool registrations
 ├── config.py          # Config loader (~/.adloop/config.yaml)
 ├── auth.py            # OAuth 2.0 + service account + token refresh
 ├── cli.py             # Interactive setup wizard
@@ -25,6 +25,7 @@ src/adloop/
 ├── tracking.py        # Tracking validation + code generation
 ├── ga4/               # GA4 Data + Admin API (reports, realtime, events)
 ├── ads/               # Google Ads API (read, write, GAQL, forecasting)
+│   └── assets.py      # Image asset upload for Performance Max
 └── safety/            # Guards, previews, audit logging
 ```
 
@@ -34,10 +35,10 @@ All tool usage rules, safety protocols, orchestration patterns, GAQL reference, 
 
 **Read and follow `.claude/rules/adloop.md` for all AdLoop MCP tool orchestration.**
 
-That file is the complete guide for combining AdLoop's 26 tools. It covers:
-- Tool inventory with parameters and when to use each
+That file is the complete guide for combining AdLoop's 30 tools. It covers:
+- Tool inventory with parameters and when to use each (including Performance Max support)
 - 8 safety rules (budget caps, dry-run defaults, Broad Match prevention, pre-write validation)
-- 12 orchestration patterns (performance review, ad creation, tracking diagnosis, etc.)
+- 14 orchestration patterns (performance review, ad creation, PMax campaigns, tracking diagnosis, etc.)
 - GAQL quick reference with syntax, common queries, and gotchas
 - GDPR consent awareness for EU markets
 - Ad copy character limits and marketing best practices
